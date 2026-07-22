@@ -1,3 +1,15 @@
+iname_name_sequence_map = require "button_bindings"
+
+button_shortcuts = {}
+for i, v in pairs(iname_name_sequence_map) do
+    button_shortcuts[i] = {
+        type = "custom-input",
+        name = "red-calc-"..v[2],
+        key_sequence = v[3] or "",
+        action = "lua",
+    }
+end
+data:extend(button_shortcuts)
 
 data:extend{{
     type = "custom-input",
@@ -5,6 +17,23 @@ data:extend{{
     key_sequence = "CONTROL + SHIFT + C",
     action = "lua",
 },
+
+{
+    type = "custom-input",
+    name = "red-calc-unfocus-1",
+    key_sequence = "mouse-button-1",
+    alternative_key_sequence = "mouse-button-2",
+    hidden = true,
+    action = "lua",
+},
+{
+    type = "custom-input",
+    name = "red-calc-unfocus-2",
+    key_sequence = "mouse-button-3",
+    hidden = true,
+    action = "lua",
+},
+
 {
     type = "shortcut",
     name = "red-calc-toggle",

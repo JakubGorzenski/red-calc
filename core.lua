@@ -10,12 +10,12 @@ function OperationEntry(arg)
 end
 function Context()
     local C = {}
-    C.operation_stack = {}
-    C.number_memory   = { A = {"0.00000000"}, B = {"0.00000000"}, C = {"0.00000000"} }
-    C.greyed_out      = false
-    C.precision       = 2
-    C.fraction_style  = 1
-    C.question_mark   = " "
+    C.operation_stack        = {}
+    C.number_memory          = {}
+    C.greyed_out             = false
+    C.precision              = 2
+    C.fraction_style         = 1
+    C.question_mark          = " "
     return C
 end
 
@@ -43,7 +43,7 @@ function is_current_valid(C)
     local number = current_operation(C).number
     local p_char = at(number, -1)
 
-    if     number:find("^[ABC]") then
+    if     number:find("^[ABCM]") then
         return true
     elseif p_char == "." or number:find("^-?$") then
         return false
@@ -52,9 +52,22 @@ function is_current_valid(C)
     end
     return true
 end
+function get_num_mem(C, array, idx)
+    local ret = C.number_memory[array]
+    if not ret then
+        ret = {}
+        C.number_memory[array] = ret
+    end
+    
+    if idx then
+        return ret[idx] or "0.00000000"
+    else
+        return ret
+    end
+end
 
 function to_fraction(decimal_part)
-    function frc(f, i)
+    local function frc(f, i)
         if i == 0 then
             return 1, math.floor(1/f)
         end
@@ -75,26 +88,30 @@ function to_fraction(decimal_part)
     repeat
         local n, d = frc(f, i)
         i = i + 1
-        if ("%.9f"):format(n/d):sub(3, p) == decimal_part then
+        if ("%.15f"):format(n/d):sub(3, p) == decimal_part then
             return n, d
         end
     until(i > 15)
-    return 0, 840
+    error("to_fraction stuck on 0."..decimal_part)
 end
 function string_round(arg)
     local C          = arg[1]
     local string     = arg[2].number
     local calculated = arg[2].calculated
-    local _, _, ABC, idx, append = string:find("([ABC])(%d?)(/?)")
+    local _, _, ABCM, idx, append = string:find("([ABCM])(%d?)(/?)")
 
-    if ABC then
+    if ABCM then
         calculated = true
         if idx and idx ~= "" then
             idx = idx + 2
         else
             idx = 1
         end
-        string = (C.number_memory[ABC][idx] .. append):gsub("//$", "")
+        string = (get_num_mem(C, ABCM, idx) .. append):gsub("//$", "")
+        if arg.remove_pointers then
+            arg[2].number = string
+            arg[2].calculated = true
+        end
     end
 
     local separator = "/"
@@ -127,6 +144,7 @@ function string_round(arg)
         if calculated then
             decimal_part = decimal_part:sub(1, C.precision)
         end
+
         if     fraction.n == 1 then
             ret_string = ("%s.%s"):format(whole or "", decimal_part)
             ret_float = fcd(ret_string)
@@ -173,9 +191,21 @@ end
 function insert_number_memory(C, equals, bracket, number)
     local selected_array = (not equals and "C") or (bracket == "(" and "B") or "A"
 
-    if C.number_memory[selected_array][0] ~= number then
-        table.insert(C.number_memory[selected_array], 1, number)
-        C.number_memory[selected_array][12] = nil
+    if get_num_mem(C, selected_array)[1] ~= number then
+        if not (C.greyed_out and C.greyed_out > 1) then
+            C.override_previous_memory = false
+        end
+
+        if C.override_previous_memory then
+            get_num_mem(C, selected_array)[1] = number
+        else
+            table.insert(get_num_mem(C, selected_array), 1, number)
+            get_num_mem(C, selected_array)[12] = nil
+        end
+        
+        if C.greyed_out and C.greyed_out > 1 then
+            C.override_previous_memory = true
+        end
     end
 end
 
@@ -184,24 +214,39 @@ function calculate(arg)
     local curr = current_operation(C)
     local prev = previous_operation(C)
 
-    if prev.stub or prev.bracket == "(" then
-        if arg.equals then
-            if curr.rq_op ~= " " then
-                C.question_mark = "?"
-                return nil
-            end
-            curr.number, cn_sign, cn_frc = string_round{C, curr, to_float=true}
-            curr.number = cn_sign..fcd_to_string(curr.number)
-            curr.calculated = true
-            insert_number_memory(C, arg.equals, prev.bracket, curr.number .. (cn_frc >= 2 and "/" or ""))
-            return curr
+    if prev.rq_op == " " and not prev.stub then
+        local idx = (tonumber(curr.number:sub(2)) or -1) + 2
+        C.operation_stack[#C.operation_stack] = nil
+        local result = calculate(arg)
+    
+        if not arg.return_result then
+            get_num_mem(C, "M")[idx] = result.number
+        else
+            C.operation_stack[#C.operation_stack + 1] = curr
         end
-        return nil
+    
+        return result
     end
 
     local a, a_sign, a_frc = string_round{C, prev, to_float=true}
     local op = prev.rq_op
-    local b, b_sign, b_frc = string_round{C, curr, to_float=true}
+    local b, b_sign, b_frc = string_round{C, curr, to_float=true, remove_pointers=arg.remove_pointers}
+
+    if prev.stub or prev.bracket == "(" then
+        if arg.equals then
+            if curr.rq_op == " " then
+                curr.number = b_sign..fcd_to_string(b)
+                curr.calculated = true
+                insert_number_memory(C, arg.equals, prev.bracket, curr.number .. (b_frc >= 2 and "/" or ""))
+                return curr
+
+            else
+                C.question_mark = "?"
+                return nil
+            end
+        end
+        return nil
+    end
 
     local frc = a_frc + b_frc > 2 and "/" or ""
     local result = fcd_ZERO
@@ -226,19 +271,32 @@ function calculate(arg)
         result = fcd_mul(a, b)
         r_sign = a_sign ~= b_sign and "-" or ""
     elseif op == "^" then
-        result = fcd_pow(a, b)
+        frc = ""
+
+        local t = {fcd_to_string(b):find("^([^.]*)[.]([^.]*)")}
+        local _, _, w, f = fcd_to_string(b):find("^([^.]*)[.]([^.]*)")
+        local n, d = to_fraction(f)
+        n = n + (w ~= "" and w * d or 0)
+        result = fcd_root(a, fcd(d))
+        result = fcd_pow(result, fcd(n))
+
+        if b_sign == "-" then
+            result = fcd_div(fcd_ONE, result)
+        end
     elseif op == "÷" or op == "\\" then
         if op == "\\" then
             a, b = b, a
         end
 
-        if fcd_cmp(b, fcd_ZERO) ~= 0 then
-            result = fcd_div(a, b)
-            r_sign = a_sign ~= b_sign and "-" or ""
-        else
-            result = fcd(fcd_cmp(a, fcd_ZERO))
-        end
+        result = fcd_div(a, b)
+        r_sign = a_sign ~= b_sign and "-" or ""
     end
+
+    if fcd_cmp(result, fcd_ZERO) == 0 then
+        r_sign = ""
+    end
+
+    result = fcd_add(result, fcd(".0000000005")) -- on tenth decimal place to not interfere with frc
 
     if arg.return_result then
         prev = OperationEntry{}
@@ -265,37 +323,58 @@ function update_display(C, is_test)
         return
     end
 
+    local prev3 = previous_operation(C, 2)
     local prev2 = previous_operation(C, 1)
     local prev  = previous_operation(C)
     local curr  = current_operation(C)
+    local calc  = calculate{C, return_result=true}
 
-    local line_3 = curr.rq_op .. curr.bracket .. "                              " -- space for alignment
     local line_2 = "NOT ASSIGNED!"
     local line_1 = "NOT ASSIGNED!"
 
-    if line_3 ~= "                                " then
-        local calc = calculate{C, return_result=true}
+    if curr.rq_op ~= " " or curr.bracket == "(" then
         if calc then
-            line_1 = ("%s%s%-28.28s%s "):format(prev2.rq_op, prev2.bracket, string_round{C, calc, visual=true}, C.question_mark)
+            line_1 = ("%s%s%-26s"):format(prev2.rq_op, prev2.bracket, string_round{C, calc, visual=true})
         else
-            line_1 = ("%s%s%-28.28s%s "):format(prev.rq_op, prev.bracket, string_round{C, curr, visual=true}, C.question_mark)
+            line_1 = ("%s%s%-26s"):format(prev.rq_op, prev.bracket, string_round{C, curr, visual=true})
         end
-        line_2 = line_3
+        line_2 = curr.rq_op .. curr.bracket.."                              "
     else
         local memory_location = "    "
-        if at(curr.number, 1, ""):find("^[ABC]") then
+        if at(curr.number, 1, ""):find("^[ABCM]") then
             memory_location = ("[%-2s]"):format(curr.number:gsub("/", ""))
         end
-        line_1 = ("%s%s%-28.28s%s "):format(prev2.rq_op, prev2.bracket, string_round{C, prev, visual=true}, C.question_mark)
-        line_2 = ("%s%s%-26.26s%s") :format(prev.rq_op,  prev.bracket,  string_round{C, curr, visual=true}, memory_location)
+
+        if prev.rq_op ~= " " or prev.stub then
+            line_2 = ("%s%s%-26s"):format(prev.rq_op, prev.bracket, string_round{C, curr, visual=true})
+            if C.immediate and calc then
+                line_1 = line_2
+                line_2 = (" =%-26s"):format(string_round{C, calc, visual=true})
+            else
+                line_1 = ("%s%s%-26s"):format(prev2.rq_op, prev2.bracket, string_round{C, prev, visual=true})
+            end
+        else
+            memory_location = (">%-2s<"):format(curr.number:gsub("/", ""))
+            line_2 = (" >%-26s"):format(string_round{C, curr, visual=true})
+            if calc then
+                line_1 = ("%s%s%-26s"):format(prev3.rq_op, prev3.bracket, string_round{C, calc, visual=true})
+            else
+                line_1 = ("%s%s%-26s"):format(prev2.rq_op, prev2.bracket, string_round{C, prev, visual=true})
+            end
+        end
+
+        line_2 = line_2 .. memory_location
     end
-    
+
+    line_1 = line_1 .. "  " .. C.question_mark .. " "
+
     if is_test then
         return line_1 .. "\n" .. line_2
     end
 
-    --testing externally requires disabling
-    --display(C, line_1, C.greyed_out, line_2)
+    if C.Display then
+        display(C, line_1, C.greyed_out, line_2)
+    end
 end
 
 
@@ -306,12 +385,13 @@ function handle_equals_button(C)
         C.question_mark = "?"
         return
     end
-
-    if #C.operation_stack == 2 and prev.bracket == " " then
-        C.greyed_out = true
+    
+    local op_stack_for_greyed_out = prev.rq_op == " " and prev.number ~= "" and 3 or 2
+    if #C.operation_stack == op_stack_for_greyed_out and prev.bracket == " " then
+        C.greyed_out = (C.greyed_out or 0) + 1
     end
 
-    if calculate{C, equals=true} then
+    if calculate{C, equals=true, remove_pointers=true} then
         previous_operation(C).bracket = " "
     end
 end
@@ -346,10 +426,11 @@ function handle_number_button(C, append)
     local curr = current_operation(C)
     append = append:sub(1, 1)
 
-    if     C.greyed_out and append == "/" then
+    if     C.greyed_out and append:find("[/M]") then
         curr.rq_op = " "
+
     elseif curr.rq_op ~= " " then
-        calculate{C}
+        calculate{C, remove_pointers=true}
         C.operation_stack[#C.operation_stack + 1] = OperationEntry{}
         curr = current_operation(C)
     end
@@ -359,13 +440,14 @@ function handle_number_button(C, append)
         curr.calculated = false
     end
 
-    local f_char = at(curr.number, 1)
-    local p_char = at(curr.number, -1)
+    local f_char = at(curr.number, 1, "")
+    local p_char = at(curr.number, -1, "")
 
-    if     append == "/" and p_char == "/" and (f_char:find("[ABC]") or curr.number:find("[.]"))then
+    if     append == "/" and p_char == "/" and (f_char:find("[ABCM]") or curr.number:find("[.]")) then
         curr.number = curr.number:sub(1, -2)
-    elseif curr.number:find("^[ABC]") then
-        local last_num_mem = #C.number_memory[f_char] - 1
+
+    elseif f_char:find("[ABC]") and append ~= "M" or f_char == "M" then
+        local last_num_mem = f_char == "M" and 10 or #get_num_mem(C, f_char) - 1
 
         if     f_char == append then
             local next_id = at(curr.number, 2)
@@ -375,7 +457,8 @@ function handle_number_button(C, append)
                 return
             end
             curr.number = f_char .. next_id
-        elseif append:find("[ABC]") then
+
+        elseif append:find("[ABC]") and f_char ~= "M" then
             curr.number = append
         elseif append:find("%d") then
             if tonumber(append) >= last_num_mem then
@@ -394,23 +477,31 @@ function handle_number_button(C, append)
 
         if     append == "." and count < 1 then
             curr.number = curr.number .. "."
-        elseif append == "/" and count < 2 then
+        elseif append == "/" and count < 2 and p_char ~= "." then
             curr.number = curr.number .. "/"
         else
             C.question_mark = "?"
         end
     elseif p_char == "/" and append == "0" then
         C.question_mark = "?"
+
     elseif curr.number == "" or append:find("%d") then
-        curr.number = curr.number .. append
+        if curr.number:find("%d%d%d%d%d%d%d%d%d%d%d%d%d%d$") then
+            C.question_mark = "?"
+        else
+            curr.number = curr.number .. append
+        end
+    elseif append == "M" then
+        C.operation_stack[#C.operation_stack + 1] = OperationEntry{number = "M"}
     else
         C.question_mark = "?"
     end
 end
 function handle_operation_button(C, op)
     local curr = current_operation(C)
+    local prev = previous_operation(C)
 
-    if     (curr.rq_op == " " and is_current_valid(C)) or C.greyed_out then
+    if     (prev.stub or prev.rq_op ~= " ") and (curr.rq_op == " " and is_current_valid(C)) or C.greyed_out then
         curr.rq_op = op
     elseif op == "−" then
         handle_number_button(C, "-")
@@ -433,7 +524,7 @@ function handle_bracket_button(C)
     if curr.rq_op ~= " " then
         curr.bracket = curr.bracket == " " and "(" or " "
     else
-        if prev.stub then
+        if prev.stub or prev.rq_op == " " then
             C.question_mark = "?"
         else
             prev.bracket = prev.bracket == " " and "(" or " "
@@ -478,6 +569,7 @@ function handle_button_press(C, text)
             ["Ans"] = handle_number_button,
             ["B"]   = handle_number_button,
             ["C"]   = handle_number_button,
+            ["M"]   = handle_number_button,
             ["+"]   = handle_operation_button,
             ["−"]   = handle_operation_button,
             ["×"]   = handle_operation_button,
@@ -506,13 +598,17 @@ function switch_fraction(C, switch)
     C.fraction_style = ({left=1, right=2})[switch]
     update_display(C)
 end
+function switch_immediate(C, switch)
+    C.immediate = ({left=false, right=true})[switch]
+    update_display(C)
+end
 
 function run_tests()
     local test_result = "["
     local function test(in_sequence, output)
         local TC = Context()
 
-        if pcall(function()
+        local success, error = pcall(function()
             for i = 1, #in_sequence do
                 local key = in_sequence:sub(i, i)
                 if     key:find("[!@#$]") then
@@ -531,23 +627,24 @@ function run_tests()
                 test_result = test_result .. "-"
             else
                 test_result = test_result .. "/"
-                print("Fail \""..in_sequence.."\":")
-                print(result:gsub("% ", "`"))
-                print("Expected:")
-                print(output:gsub("% ", "`"))
-                print("")
+                print("Fail \""..in_sequence.."\":\n"..
+                result:gsub("% ", "`")..
+                "\nExpected:\n"..
+                output:gsub("% ", "`")..
+                "\n")
             end
-        end) then
+        end)
+        if success then
         else
             test_result = test_result .. "!"
-            print("Fail \""..in_sequence.."\":")
-            print("Expected:")
-            print(output:gsub("% ", "`"))
-            print("")
+            print("Fail \""..in_sequence.."\":\n"..
+            error..
+            "\nExpected:\n"..
+            output:gsub("% ", "`")..
+            "\n")
         end
     end
---  change \\ to sth else ?
-test("100**100=", "")
+
     test("",                "                                \n                                ")
     test("1+23dddd",        "                                \n                                ")
     test("$/6=",            "                                \n   0.16666666                   ")
@@ -555,19 +652,20 @@ test("100**100=", "")
     test("$1:6=/",          "                                \n   1/6                          ")
     test("%/3=/",           "                                \n   1/3                          ")
     test("/2+0=",           "   1/2                          \n+  0                            ")
+    test("/2+1=",           "   1 1/2                        \n+  1                            ")
     test("/2+0=cA/",        "                                \n   0.50                     [A ]")
     test("A5",              "                              ? \n   0.00                     [A ]")
     test("/2=cA",           "                                \n   1/2                      [A ]")
     test(".6900/",          "                                \n   69/100                       ")
     test("$.00000001/=",    "                                \n   0.00000001                   ")
     test("1+(2*",           "+( 2                            \n×                               ")
-    test("1:0+",            "   1.00                         \n+                               ")
+    test("1:0+",            "   99999999999999.99            \n+                               ")   --test("1:0+",            "   1.00                         \n+                               ")
     test("%2=/",            "                                \n   2                            ")
     test("@1.33//",         "                                \n   1.33                         ")
     test("@1/3=//",         "                                \n   0.3333                       ")
     test("0=/",             "                                \n   0                            ")
     test("A+",              "   0.00                         \n+                               ")
-    test("@1:(0.0001=+!",   "   1.00                         \n+                               ")
+    test("@1:(0.0001=+!",   "   99999999999999.99            \n+                               ")   --test("@1:(0.0001=+!",   "   1.00                         \n+                               ")
     test("A.",              "                              ? \n   0.00                     [A ]")
     test(".01/101",         "                                \n   2/101                        ")
     test("00.1/",           "                                \n   1/10                         ")
@@ -581,8 +679,15 @@ test("100**100=", "")
     test("-2-1=",           "  -3.00                         \n−  1                            ")
     test("2*-2=",           "  -4.00                         \n× -2                            ")
     test("$100**100==",     "   99999999999999.99999999      \n^  100                          ")
+    test("10**10=",         "   10000000000.00               \n^  10                           ")
+    test(".1234567123/",    "                                \n   19589/158671                 ")
+    test("$9**.33=",        "   2.06490477                   \n^  .33                          ")
+    test("1+1=A=",          "   4.00                         \n+  2.00                         ")
+    test("$/6*3/4=",        "   1/8                          \n×  3/4                          ")
+    test("B+(2+2=",         "   0.00                         \n+  4.00                         ")
+    test("0=c1+0==AA",      "   1.00                         \n+  0.00                     [A0]")
+    test("1+1===2===AAAA",  "   10.00                        \n+  2.00                     [A2]")
+    test("/3*30=",          "   10                           \n×  30                           ")
 
     print(test_result .. "]")
 end
-
-run_tests()
